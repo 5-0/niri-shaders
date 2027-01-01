@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Johan Agurén
+
+animations {
+    window-open {
+        // The only speed control: the timing weights in the shader are
+        // stretched to fill exactly this duration.
+        duration-ms 500
+        // Linear so progress maps 1:1 to time; easing is applied per segment.
+        curve "linear"
+
+        custom-shader r"
+            // --- Tuning -------------------------------------------------------
+            // Timing values are relative weights of the timeline:
+            //   timeline = EVEN_DELAY + SWEEP + max(GROW, GROW_H, FADE)   (always fills duration-ms)
+            // so only their ratios matter. Written to sum to 1.0 for readability.
+            const float SEGMENTS    = 200.0; // number of diagonal stripes
+            const float GROW        = 0.22;  // time for one stripe to grow from 0% to 100% width
+            const float GROW_H      = 0.06;  // time for one stripe to grow from 0% to 100% length (height)
+            const float FADE        = 0.0;   // alpha fade-in time of one stripe (0 = instant)
+            const float SWEEP       = 0.56;  // first -> last stripe start within a group (0 = whole group at once)
+            const float EVEN_DELAY  = 0.22;  // when the even group starts, after the odd group
+            const float GROW_ORIGIN = 0.0;   // where a stripe grows from: 0 = left edge, 0.5 = centre, 1 = right edge
+            const float GROW_H_ORIGIN = 0.0; // where it grows lengthwise from: 0 = top-left end, 0.5 = centre, 1 = bottom-right end
+            const float AA_PX       = 1.0;   // edge softening, in px
+
+            // Negative flash: a stripe grows in as a mono negative of the window and
+            // resolves to the real window as it reaches full width. Derived from the
+            // window, so it follows the theme (light theme -> dark flash and vice versa).
+            const float NEGATIVE_ALPHA = 0.0; // starting opacity of the negative (0 = no flash)
+
+            float seg_ease(float x) {
+                x = clamp(x, 0.0, 1.0);
+                return 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x); // ease-out-cubic
+            }
+
+            // (alpha, width 0..1, length 0..1, negative amount) of stripe `idx` (0-based, left to right).
+            // Stripe #1 (idx 0) is odd, so the odd group starts at the far left.
+            vec4 seg_state(float idx, float t) {
+                float is_even = mod(idx, 2.0);       // 0 = odd group, 1 = even group
+                float k       = floor(idx / 2.0);    // position within its group
+                float stagger = SWEEP / max(ceil(SEGMENTS / 2.0) - 1.0, 1.0);
+                float start   = is_even * EVEN_DELAY + k * stagger;
+                float local   = t - start;
+                float width   = seg_ease(local / max(GROW, 0.0001));
+                float len     = seg_ease(local / max(GROW_H, 0.0001));
+                return vec4(seg_ease(local / max(FADE, 0.0001)), width, len, 1.0 - width);
+            }
+
+            vec4 open_color(vec3 coords_geo, vec3 size_geo) {
+                vec2 uv = coords_geo.xy;
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+                    return vec4(0.0);
+
+                vec3 tc    = niri_geo_to_tex * coords_geo;
+                vec4 color = texture2D(niri_tex, tc.st);
+
+                if (niri_clamped_progress >= 1.0)
+                    return color;
+
+                float t = niri_clamped_progress * (EVEN_DELAY + SWEEP + max(max(GROW, GROW_H), FADE));
+
+                // --- 45deg stripes (\\\\) in pixel space ---
+                // Lines of constant (x - y) run top-left -> bottom-right.
+                // d spans [0, W + H]; d = 0 is the bottom-left corner.
+                vec2  pos   = uv * size_geo.xy;
+                float d     = pos.x - pos.y + size_geo.y;
+                float seg_w = (size_geo.x + size_geo.y) / SEGMENTS;
+                float aa    = AA_PX * 1.4142;  // px across stripes -> d units
+                float idx   = floor(d / seg_w);
+                float al    = pos.x + pos.y;   // position along the stripes
+
+                // Coverage of this pixel by the (partly grown) stripe and its
+                // neighbours, box-filtered over aa for smooth 45deg edges.
+                float a   = 0.0;
+                float neg = 0.0;
+                for (int i = -1; i <= 1; i++) {
+                    float k   = idx + float(i);
+                    vec4  s   = seg_state(k, t);
+                    float w   = s.y * seg_w;
+                    float lo  = k * seg_w + GROW_ORIGIN * (seg_w - w);
+                    float cov = clamp((min(d + aa * 0.5, lo + w) - max(d - aa * 0.5, lo)) / aa, 0.0, 1.0);
+
+                    // Lengthwise: the stripe's span inside the window, measured on its
+                    // centre line and padded by the stripe width so the window border
+                    // never clips it. Skipped once fully grown.
+                    if (s.z < 1.0) {
+                        float c   = (k + 0.5) * seg_w - size_geo.y;  // x - y of the centre line
+                        float a0  = 2.0 * max(0.0, c) - c - seg_w - aa;
+                        float a1  = 2.0 * min(size_geo.x, size_geo.y + c) - c + seg_w + aa;
+                        float ln  = s.z * (a1 - a0);
+                        float lo2 = a0 + GROW_H_ORIGIN * (a1 - a0 - ln);
+                        cov *= clamp((min(al + aa * 0.5, lo2 + ln) - max(al - aa * 0.5, lo2)) / aa, 0.0, 1.0);
+                    }
+
+                    a   += cov * s.x;
+                    neg += cov * s.x * s.w;
+                }
+                a   = min(a, 1.0);
+                neg = neg / max(a, 0.0001);
+
+                // Mono negative of the window (texture is premultiplied).
+                float luma = dot(color.rgb / max(color.a, 0.0001), vec3(0.2126, 0.7152, 0.0722));
+                vec4  inv  = vec4(vec3(1.0 - luma) * color.a, color.a);
+                color = mix(color, inv, neg * NEGATIVE_ALPHA);
+
+                return color * a;
+            }
+        "
+    }
+
+    window-close {
+        // Same timing rules as window-open.
+        duration-ms 500
+        curve "linear"
+
+        custom-shader r"
+            // --- Tuning -------------------------------------------------------
+            // Timing values are relative weights of the timeline:
+            //   timeline = EVEN_DELAY + SWEEP + max(GROW, GROW_H, FADE)   (always fills duration-ms)
+            // so only their ratios matter. Written to sum to 1.0 for readability.
+            const float SEGMENTS    = 200.0; // number of diagonal stripes
+            const float GROW        = 0.22;  // time for one stripe to shrink from 100% to 0% width
+            const float GROW_H      = 0.06;  // time for one stripe to shrink from 100% to 0% length (height)
+            const float FADE        = 0.5;   // alpha fade-out time of one stripe (0 = instant)
+            const float SWEEP       = 0.56;  // first -> last stripe start within a group (0 = whole group at once)
+            const float EVEN_DELAY  = 0.22;  // when the even group starts, after the odd group
+            const float GROW_ORIGIN = 1.0;   // where a stripe shrinks to: 0 = left edge, 0.5 = centre, 1 = right edge
+            const float GROW_H_ORIGIN = 1.0; // where it shrinks lengthwise to: 0 = top-left end, 0.5 = centre, 1 = bottom-right end
+            const float AA_PX       = 1.0;   // edge softening, in px
+
+            // Negative flash: open in reverse - a stripe turns negative as it shrinks.
+            const float NEGATIVE_ALPHA = 0.0; // final opacity of the negative (0 = no flash)
+
+            float seg_ease(float x) {
+                x = clamp(x, 0.0, 1.0);
+                return 1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x); // ease-out-cubic
+            }
+
+            // (alpha, width 0..1, length 0..1, negative amount) of stripe `idx` (0-based, left to right).
+            // Stripe #1 (idx 0) is odd, so the odd group starts at the far left.
+            vec4 seg_state(float idx, float t) {
+                float is_even = mod(idx, 2.0);       // 0 = odd group, 1 = even group
+                float k       = floor(idx / 2.0);    // position within its group
+                float stagger = SWEEP / max(ceil(SEGMENTS / 2.0) - 1.0, 1.0);
+                float start   = is_even * EVEN_DELAY + k * stagger;
+                // Run the open animation backwards in time per stripe.
+                float local   = max(max(GROW, GROW_H), FADE) - (t - start);
+                float width   = seg_ease(local / max(GROW, 0.0001));
+                float len     = seg_ease(local / max(GROW_H, 0.0001));
+                return vec4(seg_ease(local / max(FADE, 0.0001)), width, len, 1.0 - width);
+            }
+
+            vec4 close_color(vec3 coords_geo, vec3 size_geo) {
+                vec2 uv = coords_geo.xy;
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+                    return vec4(0.0);
+
+                if (niri_clamped_progress >= 1.0)
+                    return vec4(0.0);
+
+                vec3 tc    = niri_geo_to_tex * coords_geo;
+                vec4 color = texture2D(niri_tex, tc.st);
+
+                float t = niri_clamped_progress * (EVEN_DELAY + SWEEP + max(max(GROW, GROW_H), FADE));
+
+                // --- 45deg stripes (\\\\) in pixel space, same layout as open ---
+                vec2  pos   = uv * size_geo.xy;
+                float d     = pos.x - pos.y + size_geo.y;
+                float seg_w = (size_geo.x + size_geo.y) / SEGMENTS;
+                float aa    = AA_PX * 1.4142;
+                float idx   = floor(d / seg_w);
+                float al    = pos.x + pos.y;   // position along the stripes
+
+                float a   = 0.0;
+                float neg = 0.0;
+                for (int i = -1; i <= 1; i++) {
+                    float k   = idx + float(i);
+                    vec4  s   = seg_state(k, t);
+                    float w   = s.y * seg_w;
+                    float lo  = k * seg_w + GROW_ORIGIN * (seg_w - w);
+                    float cov = clamp((min(d + aa * 0.5, lo + w) - max(d - aa * 0.5, lo)) / aa, 0.0, 1.0);
+
+                    // Lengthwise: the stripe's span inside the window, measured on its
+                    // centre line and padded by the stripe width so the window border
+                    // never clips it. Skipped once fully grown.
+                    if (s.z < 1.0) {
+                        float c   = (k + 0.5) * seg_w - size_geo.y;  // x - y of the centre line
+                        float a0  = 2.0 * max(0.0, c) - c - seg_w - aa;
+                        float a1  = 2.0 * min(size_geo.x, size_geo.y + c) - c + seg_w + aa;
+                        float ln  = s.z * (a1 - a0);
+                        float lo2 = a0 + GROW_H_ORIGIN * (a1 - a0 - ln);
+                        cov *= clamp((min(al + aa * 0.5, lo2 + ln) - max(al - aa * 0.5, lo2)) / aa, 0.0, 1.0);
+                    }
+
+                    a   += cov * s.x;
+                    neg += cov * s.x * s.w;
+                }
+                a   = min(a, 1.0);
+                neg = neg / max(a, 0.0001);
+
+                float luma = dot(color.rgb / max(color.a, 0.0001), vec3(0.2126, 0.7152, 0.0722));
+                vec4  inv  = vec4(vec3(1.0 - luma) * color.a, color.a);
+                color = mix(color, inv, neg * NEGATIVE_ALPHA);
+
+                return color * a;
+            }
+        "
+    }
+}
